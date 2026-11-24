@@ -15,6 +15,7 @@ setup(
         "torch>=2.0,<2.6",
         "torchvision>=0.15,<0.21",
         "scikit-image>=0.21",
+        "shapely>=2.1",
         "roifile>=2023.0",
         "matplotlib>=3.7",
         "opencv-python-headless>=4.8,<4.12",

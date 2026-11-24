@@ -90,9 +90,11 @@ def _select_cellpose_channels(section, channels=None, channel: int = 0) -> np.nd
     return np.stack(arrays, axis=-1)
 
 
-def _normalize_image(img: np.ndarray) -> np.ndarray:
+def _normalize_image(img: np.ndarray, mask=None) -> np.ndarray:
     x = img.astype(np.float32)
     finite = np.isfinite(x)
+    if mask is not None:
+        finite &= mask
     if not finite.any():
         return np.zeros(x.shape, dtype=np.float32)
     vals = x[finite]
@@ -101,13 +103,15 @@ def _normalize_image(img: np.ndarray) -> np.ndarray:
         lo = float(vals.min())
         hi = float(vals.max())
     x = (x - lo) / (hi - lo + 1e-8)
+    if mask is not None:
+        x[~finite] = 0
     return np.clip(x, 0.0, 1.0).astype(np.float32)
 
 
-def _normalize_cellpose_input(img: np.ndarray) -> np.ndarray:
+def _normalize_cellpose_input(img: np.ndarray, mask=None) -> np.ndarray:
     if img.ndim == 2:
-        return _normalize_image(img)
-    return np.stack([_normalize_image(img[..., i]) for i in range(img.shape[-1])], axis=-1)
+        return _normalize_image(img, mask)
+    return np.stack([_normalize_image(img[..., i], mask) for i in range(img.shape[-1])], axis=-1)
 
 
 def _standardize_image(img: np.ndarray) -> np.ndarray:
@@ -136,31 +140,41 @@ def _contour_to_points(contour: np.ndarray, img_height: int, mag: float):
     return [(float(x) * mag, float(img_height - y) * mag) for x, y in pts]
 
 
-def _labels_to_traces(series, section_num: int, labels: np.ndarray, prefix: str, min_area: int, group_name: str) -> int:
+def _labels_to_traces(series, section_num: int, labels: np.ndarray, prefix: str, min_area: int,
+                      group_name: str, *, origin=(0, 0), image_height=None, boundary=None) -> int:
     import cv2
     from PyReconstruct.modules.datatypes import Trace
+    from shapely.geometry import Polygon
 
     section = series.loadSection(section_num)
-    img_height = int(labels.shape[0])
+    img_height = int(labels.shape[0]) if image_height is None else image_height
     mag = section.mag
     created = 0
+    next_name = 1
     ids = [int(i) for i in np.unique(labels) if int(i) != 0]
 
     for label_id in ids:
         mask = (labels == label_id).astype(np.uint8)
         if int(mask.sum()) < int(min_area):
             continue
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=origin)
         for contour in contours:
-            if cv2.contourArea(contour) < float(min_area):
+            if len(contour) < 3 or cv2.contourArea(contour) < float(min_area):
                 continue
-            epsilon = max(0.5, 0.002 * cv2.arcLength(contour, True))
-            contour = cv2.approxPolyDP(contour, epsilon, True)
+            if boundary is None:
+                epsilon = max(0.5, 0.002 * cv2.arcLength(contour, True))
+                contour = cv2.approxPolyDP(contour, epsilon, True)
+            elif not boundary.contains_properly(Polygon(contour.reshape(-1, 2))):
+                continue
             points = _contour_to_points(contour, img_height, mag)
             if len(points) < 3:
                 continue
             created += 1
-            trace_name = f"{prefix}{created:05d}"
+            trace_name = f"{prefix}{next_name:05d}"
+            while boundary is not None and trace_name in section.contours:
+                next_name += 1
+                trace_name = f"{prefix}{next_name:05d}"
+            next_name += 1
             trace = Trace(trace_name, _color_for_index(created), closed=True)
             trace.points = points
             trace.fill_mode = ("transparent", "unselected")
@@ -407,10 +421,41 @@ def _load_cellpose_model(gpu: bool = False, model_source: str = "builtin", model
         return models.CellposeModel(gpu=bool(gpu), pretrained_model="cpsam_v2")
 
 
-def run_cellpose_sam_segmentation_on_section(series, section_num: int, prefix: str = "cpsam_roi_", diameter=None, min_area: int = 25, gpu: bool = False, channel: int = 0, model_source: str = "builtin", model_path: str | None = None, channels=None) -> int:
+def _cellpose_outline_crop(image, trace, mag):
+    from scipy.ndimage import binary_erosion
+    from shapely import Polygon, intersects_xy
+
+    height, width = image.shape[:2]
+    if not trace.closed or len(trace.points) < 3:
+        raise ValueError("Select one closed trace around the area to segment.")
+    # Stored trace points are already in the unaligned section coordinate system.
+    points = np.asarray(trace.asPixels(mag, height, subpix=True), dtype=float)
+    if not np.isfinite(points).all():
+        raise ValueError("The outline contains invalid coordinates.")
+    boundary = Polygon(points)
+    if not boundary.is_valid or boundary.area <= 0:
+        raise ValueError("Draw a closed outline with an interior and no crossing edges.")
+    left, top, right, bottom = boundary.bounds
+    x0, y0 = max(0, int(np.floor(left))), max(0, int(np.floor(top)))
+    x1, y1 = min(width, int(np.ceil(right)) + 1), min(height, int(np.ceil(bottom)) + 1)
+    if x0 >= x1 or y0 >= y1:
+        raise ValueError("The outline is outside the current section image.")
+    inside = intersects_xy(boundary, np.arange(x0, x1)[None, :], np.arange(y0, y1)[:, None])
+    interior = binary_erosion(inside, structure=np.ones((3, 3), dtype=bool))
+    if not interior.any():
+        raise ValueError("The selected area is too small to contain a cell.")
+    return image[y0:y1, x0:x1], inside, interior, (x0, y0), boundary
+
+
+def run_cellpose_sam_segmentation_on_section(series, section_num: int, prefix: str = "cpsam_roi_", diameter=None, min_area: int = 25, gpu: bool = False, channel: int = 0, model_source: str = "builtin", model_path: str | None = None, channels=None, *, boundary_trace=None) -> int:
     section = series.loadSection(section_num)
     img = _select_cellpose_channels(section, channels=channels, channel=channel)
-    img = _normalize_cellpose_input(img)
+    image_height = img.shape[0]
+    origin = (0, 0)
+    inside = interior = boundary = None
+    if boundary_trace is not None:
+        img, inside, interior, origin, boundary = _cellpose_outline_crop(img, boundary_trace, section.mag)
+    img = _normalize_cellpose_input(img, inside)
     model = _load_cellpose_model(gpu=gpu, model_source=model_source, model_path=model_path)
     eval_kwargs = {
         "diameter": diameter,
@@ -418,6 +463,8 @@ def run_cellpose_sam_segmentation_on_section(series, section_num: int, prefix: s
     }
     if img.ndim == 3:
         eval_kwargs["channel_axis"] = -1
+    if inside is not None:
+        eval_kwargs["normalize"] = False  # Already normalized on the selected pixels.
     try:
         result = model.eval(img, **eval_kwargs)
     except TypeError:
@@ -425,4 +472,11 @@ def run_cellpose_sam_segmentation_on_section(series, section_num: int, prefix: s
         result = model.eval(img, **eval_kwargs)
     masks = result[0] if isinstance(result, (tuple, list)) else result
     labels = np.asarray(masks).astype(np.int32)
-    return _labels_to_traces(series, section_num, labels, prefix, min_area, "seg_cellpose_sam")
+    if interior is not None:
+        if labels.shape != interior.shape:
+            raise ValueError("Cellpose returned masks with different dimensions from the selected area.")
+        # Discard entire instances that touch the edge, including the image edge.
+        touching = np.unique(labels[~interior])
+        labels = np.where(np.isin(labels, touching[touching != 0]), 0, labels)
+    return _labels_to_traces(series, section_num, labels, prefix, min_area, "seg_cellpose_sam",
+                             origin=origin, image_height=image_height, boundary=boundary)

@@ -1,11 +1,12 @@
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from pyrecon_connector.segmentation_inapp import (
+    _cellpose_outline_crop,
     _normalize_cellpose_input,
     _select_cellpose_channels,
 )
@@ -60,6 +61,28 @@ class CellposeChannelSelectionTests(unittest.TestCase):
         result = _normalize_cellpose_input(image)
 
         np.testing.assert_allclose(result[..., 0], result[..., 1], atol=1e-7)
+
+    def test_outline_crossing_image_edge_uses_visible_crop(self):
+        trace = Mock(closed=True, points=[(-2, 2), (6, 2), (6, 9), (-2, 9)])
+        trace.asPixels.return_value = trace.points
+        image = np.ones((12, 20, 2))
+        crop, inside, interior, offset, _ = _cellpose_outline_crop(image, trace, 0.25)
+        self.assertEqual(offset, (0, 2))
+        self.assertEqual(crop.shape, (8, 7, 2))
+        self.assertTrue(inside.all())
+        self.assertFalse(interior[:, 0].any())
+        self.assertTrue(interior[1:-1, 1:-1].all())
+
+    def test_outside_or_crossed_outline_is_rejected(self):
+        for points, reason in (
+            ([(40, 40), (60, 40), (60, 60)], "outside"),
+            ([(1, 1), (9, 9), (1, 9), (9, 1)], "crossing"),
+        ):
+            with self.subTest(reason=reason):
+                trace = Mock(closed=True, points=points)
+                trace.asPixels.return_value = points
+                with self.assertRaisesRegex(ValueError, reason):
+                    _cellpose_outline_crop(np.ones((12, 20)), trace, 0.25)
 
 
 if __name__ == "__main__":
