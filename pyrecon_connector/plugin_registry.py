@@ -60,7 +60,8 @@ PLUGIN_INVENTORY = (
     {
         "id": "cellpose_sam",
         "name": "Cellpose-SAM segmentation",
-        "connector_apis": ("run_cellpose_sam_segmentation_on_section",),
+        "connector_apis": ("run_cellpose_sam_segmentation_on_section", "create_cellpose_session",
+                           "train_reviewed_cellpose"),
         "engine_packages": ("cellpose", "torch", "torchvision"),
         "repository": "https://github.com/KaramiMostafa/PyReconstruct_connector_tracking_plugin",
     },
@@ -127,6 +128,7 @@ PLUGIN_MENU = (
         "actions": (
             _action("run_unet_segmentation_act", "Pre-trained U-Net microscopy...", "runUnetSegmentation", "unet_segmentation"),
             _action("run_cellpose_sam_segmentation_act", "Cellpose-SAM...", "runCellposeSAMSegmentation", "cellpose_sam"),
+            _action("train_cellpose_sam_act", "Train Cellpose-SAM from reviewed outlines...", "trainReviewedCellpose", "cellpose_sam"),
         ),
     },
     {

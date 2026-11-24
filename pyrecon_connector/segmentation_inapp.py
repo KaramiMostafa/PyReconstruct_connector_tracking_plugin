@@ -103,8 +103,7 @@ def _normalize_image(img: np.ndarray, mask=None) -> np.ndarray:
         lo = float(vals.min())
         hi = float(vals.max())
     x = (x - lo) / (hi - lo + 1e-8)
-    if mask is not None:
-        x[~finite] = 0
+    x[~finite] = 0
     return np.clip(x, 0.0, 1.0).astype(np.float32)
 
 
@@ -448,35 +447,13 @@ def _cellpose_outline_crop(image, trace, mag):
 
 
 def run_cellpose_sam_segmentation_on_section(series, section_num: int, prefix: str = "cpsam_roi_", diameter=None, min_area: int = 25, gpu: bool = False, channel: int = 0, model_source: str = "builtin", model_path: str | None = None, channels=None, *, boundary_trace=None) -> int:
+    from .cellpose_workflow import CellposeSession
     section = series.loadSection(section_num)
-    img = _select_cellpose_channels(section, channels=channels, channel=channel)
-    image_height = img.shape[0]
-    origin = (0, 0)
-    inside = interior = boundary = None
-    if boundary_trace is not None:
-        img, inside, interior, origin, boundary = _cellpose_outline_crop(img, boundary_trace, section.mag)
-    img = _normalize_cellpose_input(img, inside)
-    model = _load_cellpose_model(gpu=gpu, model_source=model_source, model_path=model_path)
-    eval_kwargs = {
-        "diameter": diameter,
-        "min_size": int(min_area),
-    }
-    if img.ndim == 3:
-        eval_kwargs["channel_axis"] = -1
-    if inside is not None:
-        eval_kwargs["normalize"] = False  # Already normalized on the selected pixels.
-    try:
-        result = model.eval(img, **eval_kwargs)
-    except TypeError:
-        eval_kwargs.pop("min_size")
-        result = model.eval(img, **eval_kwargs)
-    masks = result[0] if isinstance(result, (tuple, list)) else result
-    labels = np.asarray(masks).astype(np.int32)
-    if interior is not None:
-        if labels.shape != interior.shape:
-            raise ValueError("Cellpose returned masks with different dimensions from the selected area.")
-        # Discard entire instances that touch the edge, including the image edge.
-        touching = np.unique(labels[~interior])
-        labels = np.where(np.isin(labels, touching[touching != 0]), 0, labels)
-    return _labels_to_traces(series, section_num, labels, prefix, min_area, "seg_cellpose_sam",
-                             origin=origin, image_height=image_height, boundary=boundary)
+    session = CellposeSession(channels=[channel] if channels is None else channels, diameter=diameter,
+                              min_area=min_area, gpu=gpu, model_source=model_source, model_path=model_path)
+    result = session.predict(section, boundary_trace=boundary_trace, preview=False)
+    created = session.apply(section, result, "generic", prefix=prefix, legacy_names=True)
+    if created:
+        section.save()
+        series.save()
+    return created

@@ -53,6 +53,16 @@ def run_cellpose_sam_segmentation_on_section(*args, **kwargs):
     return _run(*args, **kwargs)
 
 
+def create_cellpose_session(**options):
+    from .cellpose_workflow import CellposeSession
+    return CellposeSession(**options)
+
+
+def train_reviewed_cellpose(*args, **kwargs):
+    from .cellpose_training import train_reviewed_cellpose as _run
+    return _run(*args, **kwargs)
+
+
 def run_multiplex_rna_mapping(*args, **kwargs):
     from .multiplex_mapping import run_multiplex_rna_mapping as _run
     return _run(*args, **kwargs)
@@ -135,6 +145,8 @@ __all__ = [
     "run_bayesian_tracking_on_series",
     "run_unet_segmentation_on_section",
     "run_cellpose_sam_segmentation_on_section",
+    "create_cellpose_session",
+    "train_reviewed_cellpose",
     "run_multiplex_rna_mapping",
     "import_multiplex_roi_folders",
     "add_feedback_record",

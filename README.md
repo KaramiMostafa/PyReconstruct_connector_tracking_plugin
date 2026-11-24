@@ -59,12 +59,21 @@ The path must point into this clone.
 | `registration.py` / `registration_core.py` | Landmark-based EM image/mask TPS registration and result export |
 | `serial_registration.py` | Chained TPS/affine registration, complete-stack export, and propagated landmarks |
 | `segmentation_inapp.py` | U-Net and Cellpose-SAM segmentation from selected image channels |
+| `cellpose_workflow.py` | Read-only Cellpose sessions, per-layer trace writes, reviewed mask validation |
+| `cellpose_training.py` | Isolated fine-tuning and publication of a new checkpoint with review metadata |
 | `hungarian_inapp.py` | Centroid/area-based one-to-one DAPI tracking |
 | `bayesian_inapp.py` | Bayesian Transformer DAPI tracking |
 | `multiplex_mapping.py` | Fiji ROI import and DAPI-guided mRNA propagation |
 | `feedback.py` | Auditable expert corrections and review reports |
 | `multiplex_analysis.py` | Expert-ROI validation and antibody-intensity analysis |
 | `connector.py` | Legacy command-line `.jser` tracking connector |
+
+For preview, batch segmentation, and expert-reviewed model training, update both
+repos and follow the [host Cellpose workflow](https://github.com/KaramiMostafa/PyReconstruct/blob/cellpose-custom-model/readme.md#preview-and-batch-segment-dapi-or-anchor-mrna).
+The host uses the public session and training APIs. The connector reuses one
+model per session; inference does not write project files. Training snapshots
+only the approved image/mask pairs locally and publishes a new checkpoint after
+successful completion. It never consumes tracking-link feedback.
 
 ## EM registration: serial stack or image pair
 
@@ -165,7 +174,8 @@ single click.
 With the host, connector, and tracking engines installed:
 
 ```bash
-python -m unittest discover -v tests
+python -m pip install pytest
+python -m pytest -q tests
 ```
 
 The suite covers serial/paired EM registration, coordinate conventions, mask

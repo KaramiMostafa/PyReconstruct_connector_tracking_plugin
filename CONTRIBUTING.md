@@ -4,7 +4,8 @@ Use Python 3.11, install both repositories in editable mode, and run the test
 suite before committing:
 
 ```bash
-python -m unittest discover -v tests
+python -m pip install pytest
+python -m pytest -q tests
 ```
 
 ## Commit format
