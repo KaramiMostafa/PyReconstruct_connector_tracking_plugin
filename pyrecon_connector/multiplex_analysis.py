@@ -7,17 +7,15 @@ from pathlib import Path
 
 import numpy as np
 
-from .multiplex_mapping import _polygon_centroid, _section_from_path, _trace_records
+from .multiplex_mapping import _polygon_centroid, _polygon_within_frame, _section_from_path, _trace_records
 
 
 def _match_centroids(predicted, expert, max_distance: float):
     if not predicted or not expert:
         return [], list(range(len(predicted))), list(range(len(expert)))
     from scipy.optimize import linear_sum_assignment
-
-    distances = np.asarray([
-        [np.linalg.norm(p.centroid - e.centroid) for e in expert] for p in predicted
-    ], dtype=float)
+    from scipy.spatial.distance import cdist
+    distances = cdist([p.centroid for p in predicted], [e.centroid for e in expert])
     rows, columns = linear_sum_assignment(distances)
     matches = [
         (int(row), int(column), float(distances[row, column]))
@@ -134,6 +132,80 @@ def _select_channel(image: np.ndarray, channel: int) -> np.ndarray:
     return np.take(image, int(channel), axis=channel_axis).astype(float)
 
 
+def measure_roi_pixels(image, px, py):
+    """Measure finite pixels at raw image coordinates; rasterize only the ROI bounds."""
+    from skimage.draw import polygon
+    if len(px) < 3 or not np.isfinite(px).all() or not np.isfinite(py).all():
+        return None
+    yy, xx = polygon(py, px, image.shape)
+    values = image[yy, xx]
+    values = values[np.isfinite(values)]
+    if not values.size:
+        return None
+    return dict(pixel_count=int(values.size), mean_intensity=float(np.mean(values, dtype=np.float64)),
+                median_intensity=float(np.median(values)), max_intensity=float(values.max()))
+
+
+def outlier_cutoff(values, multiplier=3):
+    """Exploratory upper fence for ONE section/channel/layer, not a biological label."""
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+    if values.size < 5:
+        return None
+    median = np.median(values)
+    scale = 1.4826 * np.median(np.abs(values - median))
+    if scale == 0:
+        return None  # Don't silently classify every value above a tied median.
+    return float(median + multiplier * scale)
+
+
+def section_cell_intensities(section, channel, selection, iter_rois, cancelled=lambda: False, *, signal_path=None):
+    """Measure a single slice on demand. Observed masks take precedence over predictions."""
+    from PyReconstruct.modules.backend.view.channel_utils import read_image_array, read_section_channels, split_channels
+    traces = list(iter_rois(section))
+    layer = selection
+    if selection == "whole_cell":
+        layer = "observed_mrna" if any(t[0] == "observed_mrna" for t in traces) else "mapped_mrna"
+    selected = [(i, t) for kind, i, t in traces if kind == layer]
+    if not selected:
+        return [], layer, 0
+    scales = getattr(section, "zarr_scales", None)
+    if scales is not None and 1 not in scales:
+        raise ValueError(f"Section {section.n} needs the full-resolution image (scale_1) for intensity measurement.")
+    if signal_path is not None:
+        path = Path(signal_path)
+        signal_section = _section_from_path(path.name)
+        source_section = _section_from_path(Path(section.src).name)
+        expected = section.n if source_section is None else source_section
+        if signal_section is not None and signal_section != expected:
+            raise ValueError(f"{path.name} identifies section {signal_section}, not {expected} ({section.src}).")
+        images = split_channels(read_image_array(path))
+        if images[0].shape != tuple(section.img_dims):
+            raise ValueError(f"Signal TIFF dimensions {images[0].shape} differ from the project image {section.img_dims}. "
+                             "Use the same aligned pixel grid; images are not resized.")
+    else:
+        images = read_section_channels(section)
+    if not 0 <= channel < len(images):
+        raise ValueError(f"Section {section.n} has {len(images)} channel(s); index {channel} is unavailable.")
+    image = images[channel]
+    frame_max = np.array([image.shape[1], image.shape[0]])
+    rows = []
+    for i, trace in selected:
+        if cancelled():
+            raise InterruptedError("Measurement stopped.")
+        points = np.asarray(trace.asPixels(section.mag, image.shape[0], subpix=True))
+        if not _polygon_within_frame(points, frame_max):
+            continue
+        stats = measure_roi_pixels(image, points[:, 0], points[:, 1])
+        if stats:
+            track = trace.name if layer == "tracked_dapi" else next(
+                (tag.partition(":")[2] for tag in trace.tags if tag.startswith("dapi_track:")), "")
+            rows.append(dict(section=section.n, image=path.name if signal_path else section.src,
+                             project_image=section.src, channel=channel, layer=layer, roi_name=trace.name,
+                             trace_index=i, dapi_track_name=track, **stats))
+    return rows, layer, len(selected)-len(rows)
+
+
 def measure_antibody_intensity(
     series,
     antibody_tiff_folder: str,
@@ -145,7 +217,6 @@ def measure_antibody_intensity(
 ) -> dict:
     """Measure antibody signal inside mapped RNA ROIs and write reviewable outputs."""
     import tifffile
-    from skimage.draw import polygon
 
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
@@ -171,9 +242,8 @@ def measure_antibody_intensity(
             local = roi.local_points
             px = local[:, 0] / float(section.mag)
             py = height - local[:, 1] / float(section.mag)
-            yy, xx = polygon(py, px, image.shape)
-            values = image[yy, xx]
-            if not len(values):
+            stats = measure_roi_pixels(image, px, py)
+            if not stats:
                 continue
             centroid = _polygon_centroid(roi.aligned_points)
             row = {
@@ -181,31 +251,26 @@ def measure_antibody_intensity(
                 "roi_name": roi.name,
                 "centroid_x": float(centroid[0]),
                 "centroid_y": float(centroid[1]),
-                "pixel_count": int(len(values)),
-                "mean_intensity": float(np.mean(values)),
-                "median_intensity": float(np.median(values)),
-                "max_intensity": float(np.max(values)),
+                **stats,
             }
             rows.append(row)
             section_rows.append((row, px, py))
 
         if section_rows:
             try:
-                import matplotlib
-                matplotlib.use("Agg")
-                from matplotlib import pyplot as plt
-                from matplotlib.patches import Polygon
+                from matplotlib.figure import Figure
+                from matplotlib.collections import PolyCollection
 
-                fig, ax = plt.subplots(figsize=(9, 9), dpi=150)
+                fig = Figure(figsize=(9, 9), dpi=150)
+                ax = fig.subplots()
                 lo, hi = np.percentile(image, [1, 99.5])
                 ax.imshow(image, cmap="gray", vmin=lo, vmax=max(hi, lo + 1e-9))
-                for row, px, py in section_rows:
-                    ax.add_patch(Polygon(np.column_stack((px, py)), fill=False, edgecolor="#ff4040", linewidth=0.8))
+                ax.add_collection(PolyCollection([np.column_stack((px, py)) for _, px, py in section_rows],
+                                                 facecolors="none", edgecolors="#ff4040", linewidths=0.8))
                 ax.set_title(f"Section {section_num}: antibody with mapped mRNA ROIs")
                 ax.axis("off")
                 fig.tight_layout()
                 fig.savefig(overlays / f"section_{section_num:03d}_antibody_overlay.png")
-                plt.close(fig)
             except Exception:
                 pass
 
@@ -244,11 +309,10 @@ def measure_antibody_intensity(
     scatter_path = output / "antibody_intensity_scatter.png"
     scatter_written = False
     try:
-        import matplotlib
-        matplotlib.use("Agg")
-        from matplotlib import pyplot as plt
+        from matplotlib.figure import Figure
 
-        fig, ax = plt.subplots(figsize=(11, 5), dpi=150)
+        fig = Figure(figsize=(11, 5), dpi=150)
+        ax = fig.subplots()
         x = np.arange(len(rows))
         colors = ["#d62728" if row["positive"] else "#4c78a8" for row in rows]
         ax.scatter(x, intensities, c=colors, s=14)
@@ -260,7 +324,6 @@ def measure_antibody_intensity(
         ax.set_title("Antibody intensity inside mapped mRNA ROIs")
         fig.tight_layout()
         fig.savefig(scatter_path)
-        plt.close(fig)
         scatter_written = True
     except Exception:
         pass

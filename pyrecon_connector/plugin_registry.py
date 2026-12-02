@@ -75,7 +75,7 @@ PLUGIN_INVENTORY = (
     {
         "id": "multiplex_analysis",
         "name": "Mapped-ROI validation and antibody analysis",
-        "connector_apis": ("validate_mapped_rna", "measure_antibody_intensity"),
+        "connector_apis": ("validate_mapped_rna", "measure_antibody_intensity", "section_cell_intensities", "outlier_cutoff"),
         "engine_packages": ("numpy", "matplotlib"),
         "repository": "https://github.com/KaramiMostafa/PyReconstruct_connector_tracking_plugin",
     },
@@ -120,6 +120,8 @@ PLUGIN_MENU = (
             _action("run_bayesian_tracking_act", "Bayesian Transformer tracking...", "runBayesianTracking", "bayesian_tracking"),
             None,
             _action("configure_linked_dapi_highlight_act", "Multicolor DAPI/mapped-RNA selection...", "configureLinkedDAPIHighlight", "expert_feedback"),
+            _action("intensity_review_act", "Explore cell intensities...", "openCellIntensityReview", "multiplex_analysis"),
+            _action("slice_roi_sets_act", "Export Fiji ROI ZIPs per section...", "exportSliceROISets", "multiplex_mapping"),
         ),
     },
     {

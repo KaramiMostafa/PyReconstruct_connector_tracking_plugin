@@ -3,7 +3,6 @@ from dataclasses import dataclass
 
 import cv2
 import numpy as np
-from scipy.ndimage import find_objects
 from shapely.geometry import Polygon
 
 from . import segmentation_inapp as seg
@@ -55,26 +54,6 @@ class Prediction:
     preview: np.ndarray | None
 
 
-def _contours(labels, origin, min_area, boundary):
-    found = []
-    # Inspect each instance's bounding box, not the entire TIFF per cell.
-    for index, box in enumerate(find_objects(labels), 1):
-        if box is None:
-            continue
-        ys, xs = box
-        mask = (labels[box] == index).astype(np.uint8)
-        offset = (origin[0] + xs.start, origin[1] + ys.start)
-        components, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=offset)
-        for contour in components:
-            if cv2.contourArea(contour) < min_area:
-                continue
-            if boundary is None:
-                contour = cv2.approxPolyDP(contour, max(0.5, 0.002 * cv2.arcLength(contour, True)), True)
-            elif not boundary.contains_properly(Polygon(contour.reshape(-1, 2))):
-                continue
-            if len(contour) >= 3:
-                found.append(contour)
-    return found
 
 
 def _overlay(image, contours, origin):
@@ -117,7 +96,7 @@ class CellposeSession:
         if interior is not None:
             touching = np.unique(labels[~interior])
             labels = np.where(np.isin(labels, touching[touching != 0]), 0, labels)
-        contours = _contours(labels, origin, self.min_area, boundary)
+        contours = seg._contours(labels, origin, self.min_area, boundary)
         return Prediction(section.n, height, contours, _overlay(image, contours, origin) if preview else None)
 
     @staticmethod

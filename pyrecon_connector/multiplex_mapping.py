@@ -160,8 +160,10 @@ def _trace_records(
     prefix: str = "",
     group: str = "",
     role: str = "",
+    *, section=None,
 ) -> List[_TraceRecord]:
-    section = series.loadSection(int(section_num))
+    if section is None:
+        section = series.loadSection(int(section_num))
     allowed = set(series.object_groups.getGroupObjects(group)) if group else None
     records: List[_TraceRecord] = []
     ordinal = 0
@@ -186,14 +188,19 @@ def _trace_records(
     return records
 
 
-def _associate_rna_to_dapi(rna: _TraceRecord, dapi: List[_TraceRecord], max_distance: float):
-    contained = [record for record in dapi if _point_in_polygon(record.centroid, rna.aligned_points)]
-    candidates = contained or dapi
-    if not candidates:
+def _associate_rna_to_dapi(rna, dapi, centers, excluded, max_distance):
+    # Test containment only for nuclei inside the outline's bounding box.
+    polygon = rna.aligned_points
+    in_box = ((centers >= polygon.min(axis=0)) & (centers <= polygon.max(axis=0))).all(axis=1)
+    contained = [i for i in np.flatnonzero(in_box)
+                 if dapi[i].name not in excluded and _point_in_polygon(centers[i], polygon)]
+    candidates = contained or ([i for i, r in enumerate(dapi) if r.name not in excluded]
+                               if excluded else range(len(dapi)))
+    if not len(candidates):
         return None
-    distances = [float(np.linalg.norm(record.centroid - rna.centroid)) for record in candidates]
+    distances = np.linalg.norm(centers[candidates] - rna.centroid, axis=1)
     index = int(np.argmin(distances))
-    record, distance = candidates[index], distances[index]
+    record, distance = dapi[candidates[index]], float(distances[index])
     if not contained and distance > float(max_distance):
         return None
     return record, distance, bool(contained)
@@ -204,12 +211,13 @@ def _associate_with_constraints(
     dapi: List[_TraceRecord],
     max_distance: float,
     constraints: dict,
+    centers,
+    by_name,
 ):
     entry = constraints.get(rna.name, {})
     forced = set(entry.get("correct", set()))
     excluded = set(entry.get("incorrect", set()))
-    by_name = {record.name: record for record in dapi}
-    available_forced = sorted(forced & set(by_name))
+    available_forced = sorted(name for name in forced if name in by_name)
     if len(available_forced) > 1:
         raise ValueError(
             f"RNA '{rna.name}' has multiple DAPI pairs marked correct: {', '.join(available_forced)}."
@@ -218,8 +226,7 @@ def _associate_with_constraints(
         record = by_name[available_forced[0]]
         distance = float(np.linalg.norm(record.centroid - rna.centroid))
         return record, distance, _point_in_polygon(record.centroid, rna.aligned_points), True
-    candidates = [record for record in dapi if record.name not in excluded]
-    association = _associate_rna_to_dapi(rna, candidates, max_distance)
+    association = _associate_rna_to_dapi(rna, dapi, centers, excluded, max_distance)
     if association is None:
         return None
     return (*association, bool(excluded))
@@ -239,53 +246,33 @@ def _remove_existing(section, name: str) -> None:
         section.removeTrace(trace, log_event=True)
 
 
-def _mapping_geometry(
-    rna: _TraceRecord,
-    source_dapi: _TraceRecord,
-    target_dapi: _TraceRecord,
-    source_dapi_by_name: Dict[str, _TraceRecord],
-    target_dapi_by_name: Dict[str, _TraceRecord],
-    neighbor_count: int,
-):
-    common = sorted(set(source_dapi_by_name) & set(target_dapi_by_name))
-    origins = np.asarray([source_dapi_by_name[name].centroid for name in common], dtype=float)
-    displacements = np.asarray([
-        target_dapi_by_name[name].centroid - source_dapi_by_name[name].centroid for name in common
-    ], dtype=float)
-    associated_disp = target_dapi.centroid - source_dapi.centroid
-    mapped_centroid = rna.centroid + associated_disp
-
-    if len(origins):
-        nearest = np.argsort(np.linalg.norm(origins - source_dapi.centroid[None, :], axis=1))[:max(1, min(neighbor_count, len(origins)))]
-        residual = float(np.median(np.linalg.norm(displacements[nearest] - associated_disp[None, :], axis=1)))
-    else:
-        residual = 0.0
-    return mapped_centroid, len(common), residual
-
-
-def _mapping_geometry_from_field(
-    rna: _TraceRecord,
-    source_dapi_by_name: Dict[str, _TraceRecord],
-    target_dapi_by_name: Dict[str, _TraceRecord],
-    neighbor_count: int,
-):
-    """Map by the local DAPI field when the RNA-associated identity is absent."""
-    common = sorted(set(source_dapi_by_name) & set(target_dapi_by_name))
+def _shared_tracks(source, target):
+    """Build the displacement index once per anchor/target pair, not once per ROI."""
+    from scipy.spatial import cKDTree
+    common = sorted(source.keys() & target.keys())
     if not common:
         return None
-    origins = np.asarray([source_dapi_by_name[name].centroid for name in common], dtype=float)
-    displacements = np.asarray([
-        target_dapi_by_name[name].centroid - source_dapi_by_name[name].centroid for name in common
-    ], dtype=float)
-    displacement = _idw_displacement(
-        rna.centroid[None, :], origins, displacements, neighbor_count
-    )[0]
-    nearest = np.argsort(np.linalg.norm(origins - rna.centroid[None, :], axis=1))[
-        :max(1, min(neighbor_count, len(origins)))
-    ]
-    center = np.median(displacements[nearest], axis=0)
-    residual = float(np.median(np.linalg.norm(displacements[nearest] - center[None, :], axis=1)))
-    return rna.centroid + displacement, len(common), residual
+    origins = np.asarray([source[name].centroid for name in common])
+    shifts = np.asarray([target[name].centroid for name in common]) - origins
+    return cKDTree(origins), shifts
+
+
+def _mapped_center(rna, source, target, field, neighbors):
+    if field is None:
+        return None
+    tree, shifts = field
+    origin = rna.centroid if target is None else source.centroid
+    k = min(max(1, neighbors), tree.n)
+    _, indices = tree.query(origin, k=k)
+    idx = np.atleast_1d(indices)
+    local = shifts[idx]
+    if target is None:
+        shift = _idw_displacement(origin[None, :], tree.data[idx], local, k)[0]
+        reference = np.median(local, axis=0)
+    else:
+        shift = reference = target.centroid - source.centroid
+    residual = float(np.median(np.linalg.norm(local-reference, axis=1)))
+    return rna.centroid + shift, tree.n, residual
 
 
 def _section_frame_max(section) -> np.ndarray | None:
@@ -328,10 +315,8 @@ def _write_qc_plots(
     plot_dir = output_dir / "mapping_qc"
     plot_dir.mkdir(parents=True, exist_ok=True)
     try:
-        import matplotlib
-        matplotlib.use("Agg")
-        from matplotlib import pyplot as plt
-        from matplotlib.patches import Polygon
+        from matplotlib.figure import Figure
+        from matplotlib.collections import PolyCollection
     except Exception:
         return []
 
@@ -339,13 +324,18 @@ def _write_qc_plots(
     sections = {int(value) for value in requested_sections}
     sections.update(int(row["target_section"]) for row in rows)
     sections.update(int(value) for value in dapi_points)
+    by_section = {}
+    for row in rows:
+        by_section.setdefault(int(row["target_section"]), []).append(row)
     written: List[str] = []
     for section_num in sorted(sections):
-        section_rows = [row for row in rows if int(row["target_section"]) == section_num]
-        fig, ax = plt.subplots(figsize=(9, 9), dpi=150)
+        section_rows = by_section.get(section_num, [])
+        fig = Figure(figsize=(9, 9), dpi=150)
+        ax = fig.subplots()
         points = dapi_points.get(section_num, np.zeros((0, 2)))
         if len(points):
             ax.scatter(points[:, 0], points[:, 1], s=5, color="#777777", alpha=0.5, label="DAPI")
+        outlines, edgecolors = [], []
         for row in section_rows:
             poly = polygons.get((section_num, row["mapped_name"]))
             if poly is None:
@@ -357,7 +347,11 @@ def _write_qc_plots(
                 "expert_rejected": "#e63c3c",
             }
             color = colors.get(row["status"], "#ff9f43")
-            ax.add_patch(Polygon(poly, closed=True, fill=False, edgecolor=color, linewidth=0.8))
+            outlines.append(poly)
+            edgecolors.append(color)
+        if outlines:
+            ax.add_collection(PolyCollection(outlines, facecolors="none", edgecolors=edgecolors, linewidths=.8))
+            ax.autoscale_view()
         section_messages = list(dict.fromkeys(notes.get(section_num, [])))
         if section_messages:
             ax.text(
@@ -378,7 +372,7 @@ def _write_qc_plots(
         fig.tight_layout()
         plot_path = plot_dir / f"section_{section_num:03d}_mapping.png"
         fig.savefig(plot_path)
-        plt.close(fig)
+        fig.clear()
         written.append(str(plot_path))
     return written
 
@@ -397,6 +391,7 @@ def run_multiplex_rna_mapping(
     high_confidence_threshold: float = 0.70,
     overwrite: bool = False,
     apply_feedback: bool = True,
+    render=lambda fn: fn(),
 ) -> dict:
     """Associate anchor RNA traces with tracked DAPI and map them to target sections."""
     windows = parse_mapping_windows(mapping_windows) if isinstance(mapping_windows, str) else {
@@ -432,6 +427,7 @@ def run_multiplex_rna_mapping(
     skipped_target_sections: List[dict] = []
     processed_anchor_sections: List[int] = []
     processed_target_sections: set[int] = set()
+    anchor_names = set(series.object_groups.getGroupObjects(rna_group)) if rna_group else None
     target_sections_without_dapi: set[int] = set()
     warnings: List[str] = []
     feedback_payload = {"records": []}
@@ -512,6 +508,7 @@ def run_multiplex_rna_mapping(
             continue
         processed_anchor_sections.append(anchor)
         anchor_dapi_by_name = {record.name: record for record in anchor_dapi}
+        centers = np.asarray([record.centroid for record in anchor_dapi])
 
         associations = []
         for rna in anchor_rna:
@@ -520,6 +517,7 @@ def run_multiplex_rna_mapping(
                 anchor_dapi,
                 association_max_distance,
                 association_constraints_by_anchor.get(anchor, {}),
+                centers, anchor_dapi_by_name,
             )
             if association is None:
                 skipped_unassociated += 1
@@ -535,6 +533,18 @@ def run_multiplex_rna_mapping(
                 )
                 continue
             target_section = series.loadSection(int(target_num))
+            # Never mix predictions into an observed section, even for overlapping
+            # windows, custom ROI names, or a target not declared as an anchor.
+            observed = any(
+                tr.closed and len(tr.points) >= 3 and _trace_matches_role(tr, "rna")
+                and (ANCHOR_RNA_TRACE_TAG in tr.tags or
+                     ((not rna_prefix or name.startswith(rna_prefix)) and
+                      (anchor_names is None or name in anchor_names)))
+                for name, contour in target_section.contours.items() for tr in contour.traces
+            )
+            if observed or target_num in windows:
+                skip_target(anchor, target_num, "observed_mrna", f"Section {target_num} is an RNA anchor; left unchanged.")
+                continue
             target_frame_max = _section_frame_max(target_section)
             if overwrite:
                 generated_prefix = f"{mapped_prefix}a{anchor:03d}_"
@@ -542,7 +552,7 @@ def run_multiplex_rna_mapping(
                     if str(existing_name).startswith(generated_prefix):
                         _remove_existing(target_section, existing_name)
             target_dapi = _trace_records(
-                series, target_num, dapi_prefix, dapi_group, role="dapi"
+                series, target_num, dapi_prefix, dapi_group, role="dapi", section=target_section
             )
             target_dapi_by_name = {record.name: record for record in target_dapi}
             dapi_plot_points[int(target_num)] = np.asarray([record.centroid for record in target_dapi], dtype=float)
@@ -557,6 +567,7 @@ def run_multiplex_rna_mapping(
                 target_section.save(update_series_data=True)
                 continue
 
+            field = _shared_tracks(anchor_dapi_by_name, target_dapi_by_name)
             for rna, source_dapi, association_distance, contained, association_feedback in associations:
                 mapped_name, source_uid = _stable_mapped_name(mapped_prefix, int(anchor), rna)
                 if mapped_name in target_section.contours:
@@ -565,21 +576,12 @@ def run_multiplex_rna_mapping(
                         continue
 
                 target_track = target_dapi_by_name.get(source_dapi.name)
-                mapping_mode = "tracked_identity_translation"
-                if target_track is None:
-                    fallback = _mapping_geometry_from_field(
-                        rna, anchor_dapi_by_name, target_dapi_by_name, neighbor_count
-                    )
-                    if fallback is None:
-                        skipped_missing_track += 1
-                        continue
-                    mapped_centroid_aligned, common_neighbors, residual = fallback
-                    mapping_mode = "local_translation_fallback"
-                else:
-                    mapped_centroid_aligned, common_neighbors, residual = _mapping_geometry(
-                        rna, source_dapi, target_track,
-                        anchor_dapi_by_name, target_dapi_by_name, neighbor_count,
-                    )
+                mapping_mode = "local_translation_fallback" if target_track is None else "tracked_identity_translation"
+                center = _mapped_center(rna, source_dapi, target_track, field, neighbor_count)
+                if center is None:
+                    skipped_missing_track += 1
+                    continue
+                mapped_centroid_aligned, common_neighbors, residual = center
                 mapped_centroid_local = np.asarray(
                     target_section.tform.map([mapped_centroid_aligned.tolist()], inverted=True),
                     dtype=float,
@@ -627,6 +629,7 @@ def run_multiplex_rna_mapping(
                 trace.points = [tuple(map(float, point)) for point in mapped_local]
                 trace.fill_mode = ("transparent", "unselected")
                 trace.tags.update({MAPPED_GROUP, status, f"anchor_{int(anchor):03d}", f"source_{source_uid}"})
+                trace.tags.add(f"dapi_track:{source_dapi.name}")
                 target_section.addTrace(trace, log_event=True)
                 series.object_groups.add(MAPPED_GROUP, mapped_name)
                 series.object_groups.add(
@@ -689,14 +692,14 @@ def run_multiplex_rna_mapping(
             writer = csv.DictWriter(handle, fieldnames=MAPPING_CSV_FIELDS)
             writer.writeheader()
             writer.writerows(rows)
-        plot_paths = _write_qc_plots(
+        plot_paths = render(lambda: _write_qc_plots(
             output,
             rows,
             mapped_polygons,
             dapi_plot_points,
             requested_sections=requested_targets,
             section_notes=qc_notes,
-        )
+        ))
         summary_path = output / "multiplex_rna_mapping_summary.json"
         summary["csv"] = str(csv_path)
         summary["qc_dir"] = str(output / "mapping_qc")

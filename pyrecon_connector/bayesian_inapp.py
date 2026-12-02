@@ -10,6 +10,7 @@ from tracking_BayesianTransformer import BayesianTransformerForCellTracking, tra
 from .hungarian_inapp import (
     TRACKED_DAPI_GROUP,
     _apply_link_feedback,
+    _rename_from_tracks,
     _trace_matches_source_group,
 )
 
@@ -60,6 +61,7 @@ def _make_feature_table(series, sec_nums: List[int], source_prefix: str = "", so
     rows = []
     refs: Dict[int, List[_Ref]] = {}
     sections_by_frame: Dict[int, object] = {}
+    allowed = set(series.object_groups.getGroupObjects(source_group)) if source_group else None
 
     for frame_idx, snum in enumerate(sec_nums):
         section = series.loadSection(snum)
@@ -68,7 +70,6 @@ def _make_feature_table(series, sec_nums: List[int], source_prefix: str = "", so
         frame_refs: List[_Ref] = []
         local_label = 0
 
-        allowed = set(series.object_groups.getGroupObjects(source_group)) if source_group else None
         for cname, contour in section.contours.items():
             if cname == "domain1":
                 continue
@@ -169,34 +170,6 @@ def _build_track_table(df: pd.DataFrame, matches_by_frame: Dict[int, list], fram
     return pd.DataFrame(rows)
 
 
-def _rename_from_tracks(series, sections_by_frame, refs, tracks_df: pd.DataFrame, prefix: str) -> int:
-    renamed = 0
-    for frame_idx, sub in tracks_df.groupby("FrameID"):
-        section = sections_by_frame[int(frame_idx)]
-        for r in sub.itertuples():
-            label = int(r.Label)
-            track_id = int(r.TrackID)
-            if label < 0 or label >= len(refs[int(frame_idx)]):
-                continue
-            ref = refs[int(frame_idx)][label]
-            old_name = str(ref.trace.name)
-            old_groups = set(series.object_groups.getObjectGroups(old_name))
-            new_name = f"{prefix}{track_id:05d}"
-            section.editTraceAttributes(
-                traces=[ref.trace],
-                name=new_name,
-                color=None,
-                tags=None,
-                mode=None,
-                add_tags=False,
-                log_event=True,
-            )
-            series.object_groups.add(TRACKED_DAPI_GROUP, new_name)
-            for group in old_groups:
-                series.object_groups.add(group, new_name)
-            renamed += 1
-        section.save(update_series_data=True)
-    return renamed
 
 
 def _load_or_train_model(df: pd.DataFrame, frame_ids: List[int], model_path: str | None, train_epochs: int):
@@ -228,58 +201,63 @@ def run_bayesian_tracking_on_series(
     source_group: str = "",
     apply_feedback: bool = True,
     return_details: bool = False,
+    compute=lambda fn: fn(),
 ) -> int | dict:
     sec_nums = [s for s in sorted(series.sections.keys()) if int(start_sec) <= s <= int(end_sec)]
     if len(sec_nums) < 2:
         raise ValueError("Need at least 2 sections in range.")
 
-    df, refs, sections_by_frame = _make_feature_table(series, sec_nums, source_prefix, source_group)
-    if df.empty:
-        raise ValueError("No closed traces found in selected range.")
+    def prepare():
+        df, refs, sections_by_frame = _make_feature_table(series, sec_nums, source_prefix, source_group)
+        if df.empty:
+            raise ValueError("No closed traces found in selected range.")
 
-    frame_ids = sorted(df["FrameID"].unique().astype(int).tolist())
-    if len(frame_ids) < 2:
-        raise ValueError("Need closed traces on at least 2 sections.")
+        frame_ids = sorted(df["FrameID"].unique().astype(int).tolist())
+        if len(frame_ids) < 2:
+            raise ValueError("Need closed traces on at least 2 sections.")
 
-    model, mean, std, features = _load_or_train_model(df, frame_ids, model_path, train_epochs)
-    table = _Table(df)
-    matches_by_frame = {}
+        model, mean, std, features = _load_or_train_model(df, frame_ids, model_path, train_epochs)
+        table = _Table(df)
+        matches_by_frame = {}
 
-    for frame_idx in frame_ids[:-1]:
-        if table.at(frame_idx).empty or table.at(frame_idx + 1).empty:
-            matches_by_frame[frame_idx] = []
-            continue
-        # Full triplet belief propagation scales poorly for microscopy fields
-        # with hundreds of cells and can freeze the host GUI. The bounded mode
-        # retains the Bayesian embedding/uncertainty model while limiting the
-        # spatial graph to single-cell candidates.
-        matches, _, _ = match_pair(
-            table,
-            int(frame_idx),
-            model,
-            mean,
-            std,
-            features,
-            motion_threshold=float(motion_threshold),
-            max_triplet_neighbors=0,
-            belief_max_iter=1,
-        )
-        matches_by_frame[frame_idx] = matches
-
-    tracks_df = _build_track_table(df, matches_by_frame, frame_ids)
-    feedback_stats = {"evaluated": 0, "applied": 0}
-    if apply_feedback:
-        try:
-            from .feedback import dapi_link_constraints, load_feedback
-            _apply_link_feedback(
-                tracks_df,
-                refs,
-                {section_num: frame for frame, section_num in enumerate(sec_nums)},
-                dapi_link_constraints(load_feedback(series)),
-                stats=feedback_stats,
+        for frame_idx in frame_ids[:-1]:
+            if table.at(frame_idx).empty or table.at(frame_idx + 1).empty:
+                matches_by_frame[frame_idx] = []
+                continue
+            # Full triplet belief propagation scales poorly for microscopy fields
+            # with hundreds of cells and can freeze the host GUI. The bounded mode
+            # retains the Bayesian embedding/uncertainty model while limiting the
+            # spatial graph to single-cell candidates.
+            matches, _, _ = match_pair(
+                table,
+                int(frame_idx),
+                model,
+                mean,
+                std,
+                features,
+                motion_threshold=float(motion_threshold),
+                max_triplet_neighbors=0,
+                belief_max_iter=1,
             )
-        except ValueError:
-            pass
+            matches_by_frame[frame_idx] = matches
+
+        tracks_df = _build_track_table(df, matches_by_frame, frame_ids)
+        feedback_stats = {"evaluated": 0, "applied": 0}
+        if apply_feedback:
+            try:
+                from .feedback import dapi_link_constraints, load_feedback
+                _apply_link_feedback(
+                    tracks_df,
+                    refs,
+                    {section_num: frame for frame, section_num in enumerate(sec_nums)},
+                    dapi_link_constraints(load_feedback(series)),
+                    stats=feedback_stats,
+                )
+            except ValueError:
+                pass
+        return sections_by_frame, refs, tracks_df, feedback_stats
+
+    sections_by_frame, refs, tracks_df, feedback_stats = compute(prepare)
     renamed = _rename_from_tracks(series, sections_by_frame, refs, tracks_df, prefix)
     series.save()
     if return_details:

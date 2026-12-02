@@ -113,6 +113,16 @@ def validate_mapped_rna(*args, **kwargs):
     return _run(*args, **kwargs)
 
 
+def section_cell_intensities(*args, **kwargs):
+    from .multiplex_analysis import section_cell_intensities as measure
+    return measure(*args, **kwargs)
+
+
+def outlier_cutoff(*args, **kwargs):
+    from .multiplex_analysis import outlier_cutoff as cutoff
+    return cutoff(*args, **kwargs)
+
+
 def measure_antibody_intensity(*args, **kwargs):
     from .multiplex_analysis import measure_antibody_intensity as _run
     return _run(*args, **kwargs)
@@ -158,6 +168,8 @@ __all__ = [
     "write_feedback_review",
     "validate_mapped_rna",
     "measure_antibody_intensity",
+    "section_cell_intensities",
+    "outlier_cutoff",
     "get_plugin_inventory",
     "get_plugin_menu_spec",
     "audit_plugin_assembly",

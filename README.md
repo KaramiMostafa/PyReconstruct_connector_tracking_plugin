@@ -25,6 +25,14 @@ The Hungarian and Bayesian engines remain separate installable packages. This
 connector imports them and adapts their ROI-table interfaces to PyReconstruct;
 the PyReconstruct host never imports them directly.
 
+The Tracking menu exposes the cell-intensity explorer and per-section Fiji export.
+The connector measures the selected signal image inside the host's native traces;
+the host handles section navigation, highlighting, ZIP export, and the plot window.
+Observed anchor mRNA and mapped mRNA stay separate. The interactive cutoff is
+section-local and exploratory; it does not change tracking, saved outlines, or the
+existing batch antibody report's pooled threshold. See the
+[review workflow](https://github.com/KaramiMostafa/PyReconstruct/blob/cellpose-custom-model/readme.md#inspect-cell-intensities-and-export-the-series-to-fiji).
+
 ## Developer installation
 
 From the parent directory containing all four repositories:

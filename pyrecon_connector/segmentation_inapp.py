@@ -139,47 +139,58 @@ def _contour_to_points(contour: np.ndarray, img_height: int, mag: float):
     return [(float(x) * mag, float(img_height - y) * mag) for x, y in pts]
 
 
+def _contours(labels, origin, min_area, boundary):
+    import cv2
+    from scipy.ndimage import find_objects
+    from shapely.geometry import Polygon
+    found = []
+    # Inspect each instance's bounding box, not the entire TIFF per cell.
+    for index, box in enumerate(find_objects(labels), 1):
+        if box is None:
+            continue
+        ys, xs = box
+        mask = (labels[box] == index).astype(np.uint8)
+        if mask.sum() < min_area:
+            continue
+        offset = (origin[0] + xs.start, origin[1] + ys.start)
+        components, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=offset)
+        for contour in components:
+            if cv2.contourArea(contour) < min_area:
+                continue
+            if boundary is None:
+                contour = cv2.approxPolyDP(contour, max(0.5, 0.002 * cv2.arcLength(contour, True)), True)
+            elif not boundary.contains_properly(Polygon(contour.reshape(-1, 2))):
+                continue
+            if len(contour) >= 3:
+                found.append(contour)
+    return found
+
+
 def _labels_to_traces(series, section_num: int, labels: np.ndarray, prefix: str, min_area: int,
                       group_name: str, *, origin=(0, 0), image_height=None, boundary=None) -> int:
-    import cv2
     from PyReconstruct.modules.datatypes import Trace
-    from shapely.geometry import Polygon
 
     section = series.loadSection(section_num)
     img_height = int(labels.shape[0]) if image_height is None else image_height
     mag = section.mag
     created = 0
     next_name = 1
-    ids = [int(i) for i in np.unique(labels) if int(i) != 0]
-
-    for label_id in ids:
-        mask = (labels == label_id).astype(np.uint8)
-        if int(mask.sum()) < int(min_area):
+    for contour in _contours(labels, origin, min_area, boundary):
+        points = _contour_to_points(contour, img_height, mag)
+        if len(points) < 3:
             continue
-        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE, offset=origin)
-        for contour in contours:
-            if len(contour) < 3 or cv2.contourArea(contour) < float(min_area):
-                continue
-            if boundary is None:
-                epsilon = max(0.5, 0.002 * cv2.arcLength(contour, True))
-                contour = cv2.approxPolyDP(contour, epsilon, True)
-            elif not boundary.contains_properly(Polygon(contour.reshape(-1, 2))):
-                continue
-            points = _contour_to_points(contour, img_height, mag)
-            if len(points) < 3:
-                continue
-            created += 1
-            trace_name = f"{prefix}{next_name:05d}"
-            while boundary is not None and trace_name in section.contours:
-                next_name += 1
-                trace_name = f"{prefix}{next_name:05d}"
+        created += 1
+        trace_name = f"{prefix}{next_name:05d}"
+        while boundary is not None and trace_name in section.contours:
             next_name += 1
-            trace = Trace(trace_name, _color_for_index(created), closed=True)
-            trace.points = points
-            trace.fill_mode = ("transparent", "unselected")
-            trace.tags.add(group_name)
-            section.addTrace(trace, log_event=True)
-            series.object_groups.add(group_name, trace_name)
+            trace_name = f"{prefix}{next_name:05d}"
+        next_name += 1
+        trace = Trace(trace_name, _color_for_index(created), closed=True)
+        trace.points = points
+        trace.fill_mode = ("transparent", "unselected")
+        trace.tags.add(group_name)
+        section.addTrace(trace, log_event=True)
+        series.object_groups.add(group_name, trace_name)
 
     section.save(update_series_data=True)
     series.save()
@@ -363,9 +374,9 @@ def _model_probabilities(img: np.ndarray, checkpoint_path: str | None, device: s
 
 def _remove_small_labels(labels: np.ndarray, min_area: int) -> np.ndarray:
     labels = labels.astype(np.int32, copy=True)
-    for label_id in [int(i) for i in np.unique(labels) if int(i) != 0]:
-        if int((labels == label_id).sum()) < int(min_area):
-            labels[labels == label_id] = 0
+    if labels.size:
+        counts = np.bincount(labels.ravel())
+        labels[counts[labels] < min_area] = 0
     return labels
 
 
@@ -395,11 +406,12 @@ def _probabilities_to_labels(prob: np.ndarray, threshold: float, boundary_thresh
     return _remove_small_labels(labels.astype(np.int32), min_area)
 
 
-def run_unet_segmentation_on_section(series, section_num: int, checkpoint_path: str | None = None, model_source: str = "builtin", channel: int = 0, prefix: str = "unet_roi_", threshold: float = 0.5, boundary_threshold: float = 0.5, min_area: int = 25, device: str = "cpu") -> int:
-    section = series.loadSection(section_num)
-    img = _read_section_image(section, channel=channel)
-    prob = _model_probabilities(img, checkpoint_path, device, model_source)
-    labels = _probabilities_to_labels(prob, threshold, boundary_threshold, min_area)
+def run_unet_segmentation_on_section(series, section_num: int, checkpoint_path: str | None = None, model_source: str = "builtin", channel: int = 0, prefix: str = "unet_roi_", threshold: float = 0.5, boundary_threshold: float = 0.5, min_area: int = 25, device: str = "cpu", *, compute=lambda fn: fn()) -> int:
+    def predict():
+        img = _read_section_image(series.loadSection(section_num), channel=channel)
+        prob = _model_probabilities(img, checkpoint_path, device, model_source)
+        return _probabilities_to_labels(prob, threshold, boundary_threshold, min_area)
+    labels = compute(predict)
     return _labels_to_traces(series, section_num, labels, prefix, min_area, "seg_unet")
 
 

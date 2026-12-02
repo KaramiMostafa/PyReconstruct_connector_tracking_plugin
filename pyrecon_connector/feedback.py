@@ -372,13 +372,18 @@ def write_feedback_review(series, output_dir: str | Path, prefixes: Iterable[str
                 roi_type = "anchor_mrna"
             elif str(name).startswith(prefix_values[0]):
                 roi_type = "dapi"
-            if roi_type == "other":
-                continue
             for trace in contour.traces:
+                # Tracked nuclei and RNA outlines can share the same object name.
+                tags = getattr(trace, "tags", ())
+                kind = next((kind for tag, kind in (("multiplex_mapped_rna", "mapped_mrna"),
+                            ("multiplex_rna_anchor", "anchor_mrna"), ("multiplex_dapi", "dapi"))
+                             if tag in tags), roi_type)
+                if kind == "other":
+                    continue
                 cx, cy = trace.getCentroid(tform=section.tform)
                 rows.append({
                     "section": section_num,
-                    "roi_type": roi_type,
+                    "roi_type": kind,
                     "name": str(name),
                     "centroid_x": float(cx),
                     "centroid_y": float(cy),
@@ -397,29 +402,30 @@ def write_feedback_review(series, output_dir: str | Path, prefixes: Iterable[str
     plot_written = False
     mrna_plot_written = False
     try:
-        import matplotlib
-        matplotlib.use("Agg")
-        from matplotlib import pyplot as plt
-
-        dapi_rows = [row for row in rows if row["roi_type"] == "dapi"]
-        fig, (ax_x, ax_y) = plt.subplots(2, 1, figsize=(12, 8), sharex=True, dpi=150)
-        names = sorted({row["name"] for row in dapi_rows})
-        for name in names:
-            track = sorted((row for row in dapi_rows if row["name"] == name), key=lambda row: row["section"])
+        from matplotlib.figure import Figure
+        tracks = {}
+        for row in rows:  # section order is already ascending
+            if row["roi_type"] == "dapi":
+                tracks.setdefault(row["name"], []).append(row)
+        fig = Figure(figsize=(12, 8), dpi=150)
+        ax_x, ax_y = fig.subplots(2, 1, sharex=True)
+        for name in sorted(tracks):
+            track = tracks[name]
             sections = [row["section"] for row in track]
             ax_x.plot(sections, [row["centroid_x"] for row in track], linewidth=0.8, marker=".", markersize=2)
             ax_y.plot(sections, [row["centroid_y"] for row in track], linewidth=0.8, marker=".", markersize=2)
         ax_x.set_ylabel("Aligned X")
         ax_y.set_ylabel("Aligned Y")
         ax_y.set_xlabel("Section")
-        ax_x.set_title(f"DAPI track review ({len(names)} named tracks)")
+        ax_x.set_title(f"DAPI track review ({len(tracks)} named tracks)")
         fig.tight_layout()
         fig.savefig(plot_path)
-        plt.close(fig)
+        fig.clear()
         plot_written = True
 
         mrna_rows = [row for row in rows if row["roi_type"] in {"anchor_mrna", "mapped_mrna"}]
-        fig, (ax_x, ax_y) = plt.subplots(2, 1, figsize=(12, 8), sharex=True, dpi=150)
+        fig = Figure(figsize=(12, 8), dpi=150)
+        ax_x, ax_y = fig.subplots(2, 1, sharex=True)
         for roi_type, color, label in (
             ("anchor_mrna", "#e63c3c", "anchor mRNA"),
             ("mapped_mrna", "#28a95b", "mapped mRNA"),
@@ -442,7 +448,7 @@ def write_feedback_review(series, output_dir: str | Path, prefixes: Iterable[str
         ax_x.legend()
         fig.tight_layout()
         fig.savefig(mrna_plot_path)
-        plt.close(fig)
+        fig.clear()
         mrna_plot_written = True
     except Exception:
         pass

@@ -181,6 +181,19 @@ class MultiplexMappingTests(unittest.TestCase):
             np.asarray(rna.points) - np.asarray(rna.points)[0],
         )
         self.assertIn("multiplex_mapped_rna", mapped.tags)
+        self.assertIn("dapi_track:cell_00001", mapped.tags)
+
+    def test_target_with_observed_rna_is_never_overwritten_even_when_not_listed_as_anchor(self):
+        observed = square("manual_whole_cell", 12, 10, 3)
+        observed.tags.add("multiplex_rna_anchor")
+        series = FakeSeries({
+            1: FakeSection(1, [square("cell_1", 10, 10), square("rna_1", 10, 10, 4)]),
+            2: FakeSection(2, [square("cell_1", 12, 10), observed]),
+        })
+        result = run_multiplex_rna_mapping(series, "1:2", overwrite=True)
+        self.assertEqual(result["created"], 0)
+        self.assertEqual(result["skipped_target_sections"][0]["reason"], "observed_mrna")
+        self.assertIs(series.loadSection(2).contours[observed.name].traces[0], observed)
 
     def test_nonuniform_neighbor_motion_does_not_deform_tracked_roi(self):
         source_dapi = square("cell_00001", 10, 10, 1)

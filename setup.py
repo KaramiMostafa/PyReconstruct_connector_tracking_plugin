@@ -9,7 +9,7 @@ setup(
     py_modules=["run_plugin"],
     python_requires=">=3.10",
     install_requires=[
-        "numpy==1.24.1",
+        "numpy>=1.24.1,<2",
         "pandas>=2.0",
         "scipy>=1.10",
         "torch>=2.0,<2.6",
