@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 from shapely.geometry import Polygon
+from shapely import make_valid
 
 from . import segmentation_inapp as seg
 
@@ -128,18 +129,29 @@ class CellposeSession:
         return len(prediction.contours)
 
 
-def reviewed_mask(section, layer, shape):
+def reviewed_mask(section, layer, shape, *, adjustments=None):
+    """Rasterize reviewed ROIs in native trace order; never modify project outlines."""
     h, w = shape
     labels = np.zeros(shape, np.int32)
     traces = layer_traces(section, layer)
     if not traces:
         raise ValueError(f"Section {section.n}: no reviewed {layer} outlines found.")
-    for i, trace in enumerate(traces, 1):
+    label = 0
+    for ordinal, trace in enumerate(traces, 1):
         pts = np.asarray(trace.asPixels(section.mag, h, subpix=True), dtype=float)
         where = f"Section {section.n}, ROI {trace.name}"
-        if (not trace.closed or trace.negative or len(pts) < 3 or not np.isfinite(pts).all()
-                or not Polygon(pts).is_valid):
+        if not trace.closed or trace.negative or len(pts) < 3 or not np.isfinite(pts).all():
             raise ValueError(f"{where}: supply a closed, positive, non-crossing outline.")
+        polygon = Polygon(pts)
+        if not polygon.is_valid:
+            # Imported outlines can double back along an edge: one cell plus
+            # zero-area linework. Keep its native rasterization, not a repaired
+            # geometry. Never guess which lobes of a crossed outline are a cell.
+            repaired = make_valid(polygon)
+            parts = getattr(repaired, "geoms", [repaired])
+            if sum(part.area > 0 for part in parts) != 1 or not any(
+                    part.geom_type == "Polygon" and not part.interiors for part in parts):
+                raise ValueError(f"{where}: supply a closed, positive, non-crossing outline.")
         p = np.rint(pts).astype(np.int32)
         x, y, bw, bh = cv2.boundingRect(p)
         if (pts.min(axis=0) < 0).any() or (pts.max(axis=0) > [w-1, h-1]).any() or cv2.contourArea(p) == 0:
@@ -148,7 +160,23 @@ def reviewed_mask(section, layer, shape):
         cv2.fillPoly(patch, [p], 1, offset=(-x, -y))
         dest = labels[y:y+bh, x:x+bw]
         inside = patch.astype(bool)
-        if dest[inside].any():
-            raise ValueError(f"{where}: outlines overlap; correct them before training.")
-        dest[inside] = i
+        free = inside & (dest == 0)
+        remaining = np.count_nonzero(free)
+        shared = np.count_nonzero(inside) - remaining
+        if shared:
+            # Cellpose GUI add_mask counts the filled pixels PLUS the dense outer
+            # contour when checking its 10-sample minimum. Only tiny remainders
+            # need a contour walk. Uncontested existing masks are left as supplied.
+            samples = remaining
+            if 0 < samples < 10:
+                outlines, _ = cv2.findContours(patch, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                edge = max(outlines, key=cv2.contourArea)[:, 0]
+                samples += np.count_nonzero(free[edge[:, 1], edge[:, 0]])
+            if adjustments is not None:
+                adjustments.append(dict(roi=trace.name, ordinal=ordinal, shared_pixels=int(shared),
+                                        free_pixels=int(remaining), action="trimmed" if samples >= 10 else "skipped"))
+            if samples < 10:
+                continue
+        label += 1
+        dest[free] = label
     return labels

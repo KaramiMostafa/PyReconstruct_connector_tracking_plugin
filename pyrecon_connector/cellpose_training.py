@@ -11,7 +11,8 @@ import numpy as np
 
 
 def train_reviewed_cellpose(series, section_numbers, layer, channels, output_dir, *, approved=False,
-                           epochs=100, gpu=False, cancelled=lambda: False, progress=lambda msg: None):
+                           epochs=100, gpu=False, cancelled=lambda: False, progress=lambda msg: None,
+                           return_details=False):
     if not approved:
         raise ValueError("Expert approval of complete section outlines is required.")
     from .cellpose_workflow import reviewed_mask
@@ -25,6 +26,7 @@ def train_reviewed_cellpose(series, section_numbers, layer, channels, output_dir
     with TemporaryDirectory(prefix=".cellpose-review-", dir=output) as temp:
         root = Path(temp)
         examples = []
+        overlap_summary = {"trimmed": 0, "skipped": 0}
         for n in sections:
             if cancelled():
                 raise InterruptedError("Training cancelled; no model was published.")
@@ -33,11 +35,16 @@ def train_reviewed_cellpose(series, section_numbers, layer, channels, output_dir
             progress(f"Checking reviewed outlines on section {n}…")
             section = series.loadSection(n)
             image = _select_cellpose_channels(section, channels)
-            labels = reviewed_mask(section, layer, image.shape[:2])
+            adjustments = []
+            labels = reviewed_mask(section, layer, image.shape[:2], adjustments=adjustments)
+            for adjustment in adjustments:
+                overlap_summary[adjustment["action"]] += 1
             np.savez(root / f"{n}.npz", image=image, labels=labels)
-            examples.append(dict(section=n, image=section.src, cells=int(labels.max())))
+            examples.append(dict(section=n, image=section.src, cells=int(labels.max()),
+                                 overlap_adjustments=adjustments))
         manifest = dict(series=series.name, layer=layer, channels=list(channels), examples=examples,
-                        epochs=int(epochs), gpu=bool(gpu), base_model="cpsam", expert_approved=True)
+                        epochs=int(epochs), gpu=bool(gpu), base_model="cpsam", expert_approved=True,
+                        overlap_summary=overlap_summary, overlap_policy="first trace keeps shared pixels")
         (root / "review.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         progress("Training a separate model. You can stop without changing the project.")
         with (root / "train.log").open("wb") as log, (root / "train.log").open("rb") as reader:
@@ -70,7 +77,8 @@ def train_reviewed_cellpose(series, section_numbers, layer, channels, output_dir
         (root / "review.json").rename(root / "models/review.json")
         (root / "train.log").rename(root / "models/train.log")
         (root / "models").rename(output / run)
-    return str(output / run / "weights")
+    path = str(output / run / "weights")
+    return dict(weights=path, **overlap_summary) if return_details else path
 
 
 def _train(root):
