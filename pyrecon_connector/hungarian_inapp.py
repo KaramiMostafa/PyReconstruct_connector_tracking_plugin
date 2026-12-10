@@ -5,24 +5,12 @@ from typing import Dict, List, Tuple
 
 import pandas as pd
 
-from tracking_hungarian.roi import ROIFrameTable
-from tracking_hungarian.pipeline import HungarianConfig, track_series
+import math
 
 TRACKED_DAPI_GROUP = "multiplex_tracked_dapi"
 DAPI_GROUPS = {"multiplex_dapi", TRACKED_DAPI_GROUP}
 DAPI_TRACE_TAG = "multiplex_dapi"
 RNA_TRACE_TAGS = {"multiplex_rna_anchor", "multiplex_mapped_rna"}
-
-
-def _poly_area(pts: List[Tuple[float, float]]) -> float:
-    if len(pts) < 3:
-        return 0.0
-    area2 = 0.0
-    n = len(pts)
-    for i in range(n):
-        j = (i + 1) % n
-        area2 += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1]
-    return abs(area2) * 0.5
 
 
 @dataclass
@@ -41,14 +29,14 @@ def _trace_matches_source_group(trace, source_group: str) -> bool:
     return not bool(tags & RNA_TRACE_TAGS)
 
 
-def _nearest_ref_index(frame_refs: List[_Ref], name: str, centroid) -> int | None:
+def _nearest_ref_index(frame_refs: List[_Ref], name: str, centroid, *, strict=False) -> int | None:
     if not frame_refs:
         return None
     if centroid is not None:
         # A tracking rerun can rename every trace.  The saved centroid identifies
         # the reviewed physical ROI more reliably than its previous track name.
         cx, cy = float(centroid[0]), float(centroid[1])
-        return min(
+        index = min(
             range(len(frame_refs)),
             key=lambda index: (
                 (
@@ -59,11 +47,16 @@ def _nearest_ref_index(frame_refs: List[_Ref], name: str, centroid) -> int | Non
                 str(frame_refs[index].trace.name) != str(name),
             ),
         )
+        if strict and math.dist(frame_refs[index].trace.getCentroid(), (cx, cy)) > 1e-5:
+            return None
+        return index
+    if strict:
+        return None  # Cannot safely resolve a cropped-out ROI by its old name alone.
     exact = [index for index, ref in enumerate(frame_refs) if str(ref.trace.name) == str(name)]
     return exact[0] if len(exact) == 1 else None
 
 
-def _apply_link_feedback(tracks_df, refs, frame_for_section, records, stats=None) -> int:
+def _apply_link_feedback(tracks_df, refs, frame_for_section, records, stats=None, *, strict=False) -> int:
     """Apply explicit link/unlink constraints to the computed TrackIDs."""
     applied = 0
     evaluated = 0
@@ -80,8 +73,8 @@ def _apply_link_feedback(tracks_df, refs, frame_for_section, records, stats=None
         else:
             source_name, target_name = record.get("primary_name"), record.get("secondary_name")
             source_centroid, target_centroid = record.get("primary_centroid"), record.get("secondary_centroid")
-        source_label = _nearest_ref_index(refs[source_frame], source_name, source_centroid)
-        target_label = _nearest_ref_index(refs[target_frame], target_name, target_centroid)
+        source_label = _nearest_ref_index(refs[source_frame], source_name, source_centroid, strict=strict)
+        target_label = _nearest_ref_index(refs[target_frame], target_name, target_centroid, strict=strict)
         if source_label is None or target_label is None:
             continue
         source_rows = tracks_df[
@@ -125,128 +118,10 @@ def _apply_link_feedback(tracks_df, refs, frame_for_section, records, stats=None
     return applied
 
 
-def _rename_from_tracks(series, sections_by_frame, refs, tracks_df: pd.DataFrame, prefix: str) -> int:
-    renamed = 0
-    for frame_idx, sub in tracks_df.groupby("FrameID"):
-        section = sections_by_frame[int(frame_idx)]
-        for r in sub.itertuples():
-            label = int(r.Label)
-            track_id = int(r.TrackID)
-            if label < 0 or label >= len(refs[int(frame_idx)]):
-                continue
-            ref = refs[int(frame_idx)][label]
-            old_name = str(ref.trace.name)
-            old_groups = set(series.object_groups.getObjectGroups(old_name))
-            new_name = f"{prefix}{track_id:05d}"
-            section.editTraceAttributes(
-                traces=[ref.trace],
-                name=new_name,
-                color=None,
-                tags=None,
-                mode=None,
-                add_tags=False,
-                log_event=True,
-            )
-            series.object_groups.add(TRACKED_DAPI_GROUP, new_name)
-            for group in old_groups:
-                series.object_groups.add(group, new_name)
-            renamed += 1
-        section.save(update_series_data=True)
-    return renamed
-
-
-def run_hungarian_tracking_on_series(
-    series,
-    start_sec: int,
-    end_sec: int,
-    prefix: str = "cell_",
-    source_prefix: str = "",
-    source_group: str = "",
-    apply_feedback: bool = True,
-    return_details: bool = False,
-    compute=lambda fn: fn(),
-) -> int | dict:
-    sec_nums = [s for s in sorted(series.sections.keys()) if start_sec <= s <= end_sec]
-    if len(sec_nums) < 2:
-        raise ValueError("Need at least 2 sections in range.")
-
-    def prepare():
-        rows = []
-        refs: Dict[int, List[_Ref]] = {}
-        sections_by_frame: Dict[int, object] = {}
-
-        allowed = set(series.object_groups.getGroupObjects(source_group)) if source_group else None
-        for frame_idx, snum in enumerate(sec_nums):
-            section = series.loadSection(snum)
-            sections_by_frame[frame_idx] = section
-            tform = section.tform
-
-            frame_refs: List[_Ref] = []
-            local_label = 0
-
-            for cname, contour in section.contours.items():
-                if cname == "domain1":
-                    continue
-                if source_prefix and not str(cname).startswith(source_prefix):
-                    continue
-                if allowed is not None and cname not in allowed:
-                    continue
-                for tr in contour.traces:
-                    if not _trace_matches_source_group(tr, source_group):
-                        continue
-                    if (not tr.closed) or (len(tr.points) < 3):
-                        continue
-
-                    cx, cy = tr.getCentroid(tform=tform)
-                    pts_t = tform.map(tr.points)
-                    area = _poly_area(pts_t)
-
-                    rows.append(
-                        {
-                            "FrameID": frame_idx,
-                            "Label": local_label,
-                            "Centroid_X": float(cx),
-                            "Centroid_Y": float(cy),
-                            "Area": float(area),
-                        }
-                    )
-                    frame_refs.append(_Ref(section_num=snum, trace=tr))
-                    local_label += 1
-
-            refs[frame_idx] = frame_refs
-
-        df = pd.DataFrame(rows)
-        if df.empty:
-            raise ValueError("No closed traces found in selected range.")
-
-        tbl = ROIFrameTable(df)
-        cfg = HungarianConfig()
-        tracks_df = track_series(tbl, cfg)
-        feedback_stats = {"evaluated": 0, "applied": 0}
-        if apply_feedback:
-            try:
-                from .feedback import dapi_link_constraints, load_feedback
-                records = dapi_link_constraints(load_feedback(series))
-                _apply_link_feedback(
-                    tracks_df,
-                    refs,
-                    {section_num: frame for frame, section_num in enumerate(sec_nums)},
-                    records,
-                    stats=feedback_stats,
-                )
-            except ValueError:
-                pass
-        return sections_by_frame, refs, tracks_df, feedback_stats
-
-    sections_by_frame, refs, tracks_df, feedback_stats = compute(prepare)
-
-    renamed = _rename_from_tracks(series, sections_by_frame, refs, tracks_df, prefix)
-    series.save()
-
-    if return_details:
-        return {
-            "renamed": renamed,
-            "feedback_evaluated": feedback_stats["evaluated"],
-            "feedback_applied": feedback_stats["applied"],
-        }
-    return renamed
+def run_hungarian_tracking_on_series(series, start_sec, end_sec, prefix="cell_", source_prefix="",
+                                     source_group="", apply_feedback=True, return_details=False,
+                                     compute=lambda fn: fn(), *, scope=None, compensate=True, states=None, publish=None):
+    from .tracking_series import run_tracking
+    return run_tracking(series, start_sec, end_sec, "hungarian", prefix, source_prefix, source_group,
+                        apply_feedback, return_details, compute, scope=scope, compensate=compensate, states=states,
+                        publish=publish)

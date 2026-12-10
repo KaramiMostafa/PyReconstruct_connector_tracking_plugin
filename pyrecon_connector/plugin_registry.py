@@ -47,7 +47,7 @@ PLUGIN_INVENTORY = (
         "id": "bayesian_tracking",
         "name": "Bayesian Transformer DAPI tracking",
         "connector_apis": ("run_bayesian_tracking_on_series",),
-        "engine_packages": ("tracking_BayesianTransformer",),
+        "engine_packages": ("tracking_BayesianTransformer", "tracking_hungarian"),
         "repository": "https://github.com/KaramiMostafa/PyReconstruct_Tracking_PlugIn_BayesianTransformer",
     },
     {

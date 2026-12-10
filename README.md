@@ -71,10 +71,24 @@ The path must point into this clone.
 | `cellpose_training.py` | Isolated fine-tuning and publication of a new checkpoint with review metadata |
 | `hungarian_inapp.py` | Centroid/area-based one-to-one DAPI tracking |
 | `bayesian_inapp.py` | Bayesian Transformer DAPI tracking |
+| `tracking_series.py` / `tracking_job.py` | Area filtering in aligned coordinates, isolated numeric worker, native trace writeback |
 | `multiplex_mapping.py` | Fiji ROI import and DAPI-guided mRNA propagation |
 | `feedback.py` | Auditable expert corrections and review reports |
 | `multiplex_analysis.py` | Expert-ROI validation and antibody-intensity analysis |
 | `connector.py` | Legacy command-line `.jser` tracking connector |
+
+For the interactive trackers, update **both engines, the connector, and the host**.
+The serial-section matcher solves a sparse one-to-one assignment with unmatched
+cells allowed. It uses at most twelve real assignment candidates per nucleus.
+The Bayesian option adds a learned mean/uncertainty term; without a checkpoint
+its training pairs are estimates, not manually labeled identities. The legacy
+division/lineage CLI is separate.
+
+To run the crowded/deformed regression cases: `python -m pytest -q tests/test_spatial_tracking.py`.
+In the 5,000-nucleus synthetic pair (seed 4001; shuffled order, appearances,
+disappearances and smooth displacement), link precision/recall were 98.5%/98.9%
+for Hungarian and 99.0%/99.0% for Bayesian (one training epoch). These are
+synthetic correspondences, **not** measured accuracy on lab images.
 
 For preview, batch segmentation, and expert-reviewed model training, update both
 repos and follow the [host Cellpose workflow](https://github.com/KaramiMostafa/PyReconstruct/blob/cellpose-custom-model/readme.md#preview-and-batch-segment-dapi-or-anchor-mrna).

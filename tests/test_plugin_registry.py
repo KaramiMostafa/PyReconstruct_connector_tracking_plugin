@@ -37,8 +37,10 @@ class PluginRegistryTests(unittest.TestCase):
         root = Path(__file__).parents[1] / "pyrecon_connector"
         hungarian = (root / "hungarian_inapp.py").read_text(encoding="utf-8")
         bayesian = (root / "bayesian_inapp.py").read_text(encoding="utf-8")
-        self.assertIn("from tracking_hungarian", hungarian)
-        self.assertIn("from tracking_BayesianTransformer", bayesian)
+        worker = (root / "tracking_job.py").read_text(encoding="utf-8")
+        self.assertIn("from tracking_hungarian", worker)
+        self.assertIn("from tracking_BayesianTransformer", worker)
+        self.assertNotIn("import torch", hungarian + bayesian)
 
 
 if __name__ == "__main__":
