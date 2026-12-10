@@ -5,7 +5,7 @@ import re
 
 import numpy as np
 import pandas as pd
-from shapely import intersects_xy, prepare
+from shapely import intersects_xy, prepare, union_all
 from shapely.geometry import Polygon
 
 from .hungarian_inapp import _Ref, _apply_link_feedback, _trace_matches_source_group, TRACKED_DAPI_GROUP
@@ -29,7 +29,6 @@ def polygon(points):
     poly = Polygon(points)
     if not poly.is_valid or poly.area <= 0:
         raise ValueError("Tracking area must be a closed outline without crossings.")
-    prepare(poly)
     return poly
 
 
@@ -43,6 +42,7 @@ def measurements(series, numbers, source_prefix, source_group, scope, cancelled)
             raise ValueError("Enter the name of the tracking boundary.")
         if scope["mode"] == "aligned":
             shared = polygon(scope["points"])
+            prepare(shared)
         elif scope["mode"] != "per_section":
             raise ValueError("Unknown tracking area mode.")
     rows, refs, skipped = [], {}, []
@@ -57,9 +57,16 @@ def measurements(series, numbers, source_prefix, source_group, scope, cancelled)
             if not contour or not contour.traces:
                 skipped.append(sn)
                 continue
-            if len(contour.traces) != 1 or not contour.traces[0].closed or contour.traces[0].negative:
-                raise ValueError(f"Section {sn}: use exactly one closed, positive '{boundary}' outline.")
-            mask = polygon(tform.map(contour.traces[0].points))
+            polygons = []
+            for trace in contour.traces:
+                if not trace.closed or trace.negative:
+                    raise ValueError(f"Section {sn}: every '{boundary}' outline must be closed and positive.")
+                try:
+                    polygons.append(polygon(tform.map(trace.points)))
+                except ValueError as exc:
+                    raise ValueError(f"Section {sn}, '{boundary}': {exc}") from exc
+            mask = polygons[0] if len(polygons) == 1 else union_all(polygons)
+            prepare(mask)
         entries = []
         for name, contour in section.contours.items():
             if name in {"domain1", boundary} or (source_prefix and not name.startswith(source_prefix)):
@@ -146,6 +153,15 @@ def run_tracking(series, start, end, engine, prefix, source_prefix, source_group
     def calculate(cancelled=lambda: False):
         df, refs, missing = measurements(series, numbers, source_prefix, source_group, scope, cancelled)
         if df.FrameID.nunique() < 2:
+            if scope and scope["mode"] == "per_section":
+                name = scope["name"]
+                span = f"sections {numbers[0]}–{numbers[-1]}"
+                if not refs:
+                    raise ValueError(f"No outlines named '{name}' in {span}. Check the boundary object name "
+                                     "and section range. No ROIs were changed.")
+                raise ValueError(f"Found '{name}' on {len(refs)} of {len(numbers)} sections in {span}, "
+                                 f"but only {df.FrameID.nunique()} contained eligible cells inside. "
+                                 "Tracking needs at least two. Check the outlines and source filters.")
             raise ValueError("Need eligible cells on at least two sections. Check the group, range and boundaries.")
         tracks = isolated_tracks(df, engine, cancelled, **options)
         expected = pd.MultiIndex.from_frame(df[["FrameID","Label"]])
